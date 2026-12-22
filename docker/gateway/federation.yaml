@@ -1,0 +1,11 @@
+# Federation gateway configuration used by docker compose.
+server:
+  port: 8090
+  upstream-timeout-seconds: 10
+uc:
+  base-url: http://unitycatalog:8080
+federated-catalogs:
+  - name: lakekeeper          # catalog name as seen through Unity Catalog
+    type: lakekeeper
+    base-url: http://lakekeeper:8181
+    warehouse: demo           # Lakekeeper warehouse to federate

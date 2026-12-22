@@ -1,0 +1,192 @@
+# Local lakehouse stack: MinIO + Lakekeeper + Unity Catalog OSS + federation gateway
+# + Spark (seed/demo) + Trino. Versions are pinned in .env.
+# Demo-only: authentication is disabled everywhere and credentials are static.
+
+x-lakekeeper-env: &lakekeeper-env
+  LAKEKEEPER__PG_ENCRYPTION_KEY: This-is-NOT-Secure-demo-only
+  LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:postgres@postgres:5432/postgres
+  LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:postgres@postgres:5432/postgres
+  LAKEKEEPER__BASE_URI: http://lakekeeper:8181
+  RUST_LOG: info
+
+services:
+  # ---------------------------------------------------------------- storage
+  minio:
+    image: ${MINIO_IMAGE}
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio-data:/data
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 3s
+      timeout: 10s
+      retries: 20
+      start_period: 5s
+
+  minio-init:
+    image: ${MC_IMAGE}
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        set -e
+        mc alias set local http://minio:9000 ${MINIO_ROOT_USER} ${MINIO_ROOT_PASSWORD}
+        mc mb --ignore-existing local/lakehouse
+        mc ls local
+    restart: "no"
+
+  # ------------------------------------------------------------- lakekeeper
+  postgres:
+    image: ${POSTGRES_IMAGE}
+    environment:
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 2s
+      timeout: 10s
+      retries: 20
+      start_period: 5s
+
+  lakekeeper-migrate:
+    image: ${LAKEKEEPER_IMAGE}
+    environment: *lakekeeper-env
+    command: ["migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  lakekeeper:
+    image: ${LAKEKEEPER_IMAGE}
+    environment: *lakekeeper-env
+    command: ["serve"]
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    ports:
+      - "8181:8181"
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 2s
+      timeout: 10s
+      retries: 20
+      start_period: 3s
+
+  lakekeeper-setup:
+    image: ${CURL_IMAGE}
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/setup/setup.sh"]
+    volumes:
+      - ./lakekeeper:/setup:ro
+    restart: "no"
+
+  # ---------------------------------------------------------- unity catalog
+  unitycatalog:
+    image: ${UNITYCATALOG_IMAGE}
+    volumes:
+      - uc-db:/home/unitycatalog/etc/db
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8080/api/2.1/unity-catalog/catalogs || exit 1"]
+      interval: 3s
+      timeout: 10s
+      retries: 40
+      start_period: 10s
+
+  # ---------------------------------------------------- federation gateway
+  gateway:
+    build:
+      context: ../gateway
+    image: uclk-gateway:local
+    volumes:
+      - ./gateway/federation.yaml:/etc/gateway/federation.yaml:ro
+    ports:
+      - "8090:8090"
+    depends_on:
+      unitycatalog:
+        condition: service_healthy
+      lakekeeper:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8090/health | grep -q '\"status\":\"UP\"'"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+      start_period: 5s
+
+  # ------------------------------------------------------------------ spark
+  # Image shared by the seed job and the demo script.
+  spark:
+    build:
+      context: ./spark
+      args:
+        SPARK_IMAGE: ${SPARK_IMAGE}
+        ICEBERG_VERSION: ${ICEBERG_VERSION}
+    image: uclk-spark:local
+    profiles: ["tools"]
+    environment: &spark-env
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+      AWS_REGION: ${S3_REGION}
+    volumes:
+      - ../demo/spark:/opt/demo:ro
+    command: ["spark-submit", "--version"]
+
+  seed:
+    image: uclk-spark:local
+    build:
+      context: ./spark
+      args:
+        SPARK_IMAGE: ${SPARK_IMAGE}
+        ICEBERG_VERSION: ${ICEBERG_VERSION}
+    environment: *spark-env
+    volumes:
+      - ../demo/spark:/opt/demo:ro
+    command: ["spark-submit", "--master", "local[2]", "/opt/demo/seed.py"]
+    depends_on:
+      lakekeeper-setup:
+        condition: service_completed_successfully
+    restart: "no"
+
+  # ------------------------------------------------------------------ trino
+  trino:
+    image: ${TRINO_IMAGE}
+    environment:
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog:ro
+    ports:
+      - "8081:8080"
+    depends_on:
+      gateway:
+        condition: service_healthy
+      seed:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "trino --execute 'SELECT 1' >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 20s
+      retries: 40
+      start_period: 20s
+
+volumes:
+  minio-data:
+  postgres-data:
+  uc-db:
